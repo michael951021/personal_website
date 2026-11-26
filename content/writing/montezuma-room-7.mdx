@@ -1,0 +1,98 @@
+---
+title: "Montezuma's Revenge Without Restores, Part 2: The Laser Gate"
+date: "2026-11-21"
+summary: Every no-restore system I ran stopped at the same laser gate in room 7. I measured the gate, worked out why restores make it easy, and found one setting that learns to cross it from reset. The short version is that it matters which crossings get recorded, more than how often one is found.
+tags: [RL, Exploration, Atari]
+---
+
+Hi! This is part 2 of my Montezuma's Revenge project. [Part 1](/writing/montezuma-no-restores) ended with two very different no-restore systems, my LR-GoWU and an existing route walker called GWRW, both learning the same 2,500-point route in ~30M frames and then stopping at the same place: room 7, which has two laser barriers. GoWU, which restores saved emulator states, walks right through it.
+
+The goal for these two weeks was to find out what about room 7 stops them, and whether anything that plays every game from reset can learn to cross it.
+
+## 1. The Gate, Measured
+
+I pulled the laser state and player position out of saved games (from RAM, for analysis only, none of the algorithms read it). The lasers are **on for 23 decisions and off for 9** (one decision is 4 frames), in every saved game. The player walks 4 pixels per decision, so about 36 pixels per off window. That's enough to get through one barrier but not both, so a crossing has to be two timed moves with a wait in between:
+
+<MzCrossing />
+
+Each move alone is easy. The hard part is chaining them, and it's also hard to *learn* from a recording like this one. The frame stack the agent sees at the decisive step (RIGHTFIRE at decision 32) is pixel-identical to the one 12 decisions earlier where it pressed FIRE and stood still. Same input, different label, so behaviour cloning on this demo learns to "go" at random.
+
+## 2. Where They Die
+
+Across the 8 runs that never learned the crossing (about 765k room-7 deaths), almost every life is lost at the same few pixels:
+
+<MzDeaths />
+
+**90% of room-7 deaths are in x 8–11**, right at the first barrier. A third of games get past x 16, 14% reach the second barrier, and **0.23% get past the gate**.
+
+## 3. Why Restores Make It Easy
+
+To see how much of this is about the explorer, I wrote a small model of the gate (the 23/9 cycle, walking speed, the zones above, sticky actions) and ran different random explorers through it:
+
+<MzToyModel />
+
+The held-random explorer that GoWU, LR-GoWU and later GWRW-HR use gets through from the entrance about **once per 8,300 tries**. From the safe gap it gets through **~6% of the time**, about 500× better. Changing the explorer's style moves the odds by at most ~5×. Changing *where exploring starts* moves them by ~500×.
+
+That's exactly what restores give GoWU. Any particle that survives into the gap becomes a saved state (it's new, so it wins on novelty), the laser phase is saved with it, and later bursts start from there. A failed try costs 5–15 decisions. Across 29 of my GoWU runs, the median time from first reaching room 7 to first reaching room 13 (past the gate) was ~3M frames. Without restores, every try at barrier 1 costs a full walk back from the start of the game (~330–500 decisions), and the toy model puts a crossing at ~3M *decisions*. That matches what I saw: GWRW-HR's run a crossed about 10 times in its first 100M frames.
+
+I didn't test giving a no-restore system the gap as a starting point, since that needs saved states, which this whole project excludes.
+
+## 4. Finding a Crossing Isn't the Problem
+
+The surprising part was that every system *did* find crossings by luck. They just never turned them into something they could repeat.
+
+**LR-GoWU** stores every new position as a landmark, so all four v2 runs had landmarks past the gate. But its return policy π_R reached the safe gap in only 3.4% of tries, and anything past the gate once in 1,153. It has to make both timed moves from 1–2 random-walk demos, with no penalty for dying, and after 5% success over 64 tries the rollback rule gives up and moves the goal back. I tried two changes to the return policy (v3): cloning shorter route segments instead of whole games, and adding an intrinsic value head as in the RND paper. In neither run did π_R reach a cell in the gap or past it, and the first change also made returns to the earlier rooms much worse (test 812 vs v2's ~2,450).
+
+**GWRW** makes landmarks from rewards and screen changes. Walking past the gate only changes 1–3% of the pixels (the player sprite), so it's still the same screen. The only way a crossing gets in is a small "frontier" buffer of novel moments, and when one gets in, the route walker μ is cloned on that single recording. If the recording has deaths and a long wander in it, μ can't repeat it.
+
+## 5. GWRW-HR: One Setting That Learned It
+
+The cheapest swap between the two systems was to give GWRW GoWU's explorer: replace its three learned explorers with the held random action (I checked first, and its learned explorers were at 99.4% of uniform entropy anyway). I ran two variants, 96 games each:
+
+- **a**: the explorer plays until game over (like GWRW)
+- **b**: the explorer stops at the first life lost after μ hands over (like LR-GoWU)
+
+At 100M they looked identical to GWRW. I let them run to 400M, and at ~236M frames run b took off. The metric that tells "found by luck" apart from "learned" is how often μ *itself* walks past the gate before handing over:
+
+<MzGateLearning />
+
+By 300M, 64% of b's room-7 games got past the gate, and after that ~80%. Run a found crossings at the same time but μ didn't start delivering them until ~430M, and only rarely. The frozen tests (no learning, 192 games, every game from reset) show the same split:
+
+<MzFrozen />
+
+Why b and not a? Both found crossings around 232–244M. Run a's crossings came late in long games, after dying at the barrier first: its first room-13 landmark was recorded at game step 1,922. Run b's explorer stops at its first death, so **every crossing it records is short and death-free** (its first room-13 landmark came at step 443). That's a recording μ can actually imitate.
+
+## 6. Is It Repeatable?
+
+One run is one run, so I ran replicates and a few one-change variants around it:
+
+<MzGateRuns />
+
+- **b config, more and deeper frontier targets (2 replicates).** Replicate 1 learned the crossing at 239M (GWRW-HR b: 236M) and matched b by 500M. Replicate 2 found room 13 at 138M but never learned it. Its crossing was saved under an unusual landmark order that μ almost never walks, so the room-13 landmark was never once targeted in 360M frames. In every run that did learn, μ was sent to the new landmark within ~1M frames of finding it.
+- **a config, same change (2 replicates).** Found crossings much earlier, at 50M and 151M, but μ never learned them: about 1,300 games targeted past-gate landmarks and none arrived. These crossings came after ~5 deaths each.
+- **One life per game.** Every game, route included, ends at the first death. This was ~10× slower to even reach room 7, because every learned route had been spending a life in room 1 as a shortcut. But one replicate still learned the crossing, at ~790M, and reached the same level as b by 1B.
+- **No game reward at all.** Landmarks only come from screen changes. It still reached room 13 and rooms 21–22 (219–252M, about 10× slower) but never learned the crossing.
+
+So the count is: when the explorer stops at its first death, μ learned the crossing in **3 of 5 runs** (2 of 3 with spare lives on the route, 1 of 2 with one life, and the other one-life run was just starting at 1B). When it plays on to game over, it learned it in **0 of 7 runs** by 300M, and only weakly in GWRW-HR a after ~430M.
+
+## What Didn't Work
+
+Several knobs I expected to help did nothing at room 7, or made things worse:
+
+- **Less random explorers** (GWRW entropy 0.03 instead of 1.0): barely reached room 7. Early finds came from randomness.
+- **Only target the deepest route**: the archive got deeper, but μ only practised the first landmark and the route fell apart.
+- **A stronger frontier depth bonus** (tested twice): depth here means route length, not progress through the level, so key detours in rooms 2 and 5 count as "deep" as room 7. No change at the gate.
+- **LR-GoWU v3** (leg cloning, RND-paper value head): π_R never reached the gap in either run.
+
+## Conclusions and Future Improvement
+
+The main lesson is that for a no-restore agent, finding a hard state is the easy part, and **what gets recorded decides whether it can be learned**. Short, death-free crossings get imitated, and long, lucky ones don't, even when they're found 150M frames earlier. GWRW-HR b's frozen policy now gets past the gate in ~99% of its room-7 tries from reset, which makes it the first no-restore policy in this project that plays past room 7 (max 5,600).
+
+It's still a long way from GoWU's level 3, and the next steps are mostly about bringing this back to LR-GoWU:
+
+- Keep demos only from short, death-free crossings, and weight cloning by return success instead of speed
+- Make the safe gap a stepping stone without restores: don't roll back from a goal whose success is rising, and send a fixed share of returns to gap cells
+- Teach waiting: a death penalty during the return, or self-imitation on returns that arrived
+- A screen-reactive explorer that re-draws its action when the lasers toggle (~5× better odds in the toy model, ~20 lines of code)
+
+Code, per-run architecture notes, and the gate analysis scripts: [github.com/michael951021/gowu-montezuma](https://github.com/michael951021/gowu-montezuma).

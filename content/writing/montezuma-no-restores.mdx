@@ -1,0 +1,75 @@
+---
+title: "Montezuma's Revenge Without Restores, Part 1"
+date: "2026-11-07"
+summary: Reproduced GoWU, a tree search that solves Montezuma's Revenge by restoring saved emulator states, then built LR-GoWU, which has to walk back to every state it wants to explore from. Both no-restore systems I tried learn the same 2,500-point route in ~30M frames and then stop at the same laser gate.
+tags: [RL, Exploration, Atari]
+---
+
+Hi! The goal of this project is to see how much of a hard-exploration result survives when you take away the emulator's save button.
+
+Montezuma's Revenge is the classic hard-exploration Atari game: rewards are far apart, and one wrong jump costs a life. GoWU ([Mhammedi & Cohan, 2026](https://arxiv.org/abs/2603.22273)) reports ~98.7k points after 400M frames of exploration, far above earlier methods (Go-Explore 43.8k, RND 8.2k). But GoWU explores by **restoring saved emulator states**: when a branch of its search looks promising, it jumps straight back there for free. A real agent can't do that, it has to walk back from the start of the game.
+
+So the plan was two steps: reproduce GoWU, then replace its restores with a learned policy that walks back from reset (LR-GoWU, "learned-return GoWU"). This report covers the first ~3 weeks, up to November 7. [Part 2](/writing/montezuma-room-7) covers what came after.
+
+## 1. Reproducing GoWU
+
+There is no official GoWU code, so I wrote it from the paper: the lineage tree of saved states, 4 groups of 32 particles that each hold one random action for 5–15 steps, a "winner" picked by highest score first and then by RND novelty, and rollbacks when everything dies. Everything runs on two 3090s, about 50k frames per second per seed.
+
+The first runs stalled at 10–15k. Before changing anything I audited the code against the paper line by line (it matched), then ran one change at a time on the same two seeds:
+
+<MzFidelity />
+
+Two things fixed most of it, and both were in a later version of the paper (v4) that I hadn't implemented from: a held random action with a 20% chance per step of switching, and a much faster RND learner. With those, 3 of 4 seeds left level 1 by 100M.
+
+The bigger problem was a **trap in room 8**. The key hangs above a rope post. Particles jump onto the post and grab the key, and from the post there is no way out: I checked with an exhaustive search over held-action sequences and a ~1M-step Go-Explore-style cell search, and nothing leaves the room. But particles on the post never die, and they have +100 over everyone else, so they win every comparison. The global sync then copies every other group into the trap. 15 of the 18 runs up to then ended with the winner in room 8 (mostly on that post). This follows directly from the algorithm as written, and the paper doesn't say how its runs avoid it.
+
+I added one rule that isn't in the paper: if the winner stays in one room at the same score for 200 iterations, those cells are marked dead. It fired once per seed, in room 8, and both seeds escaped and reached level 3:
+
+<MzCurves />
+
+So my reproduction gets to ~34–39k at 400M without the fix and ~72k with it, against the paper's 98.7k. After ~72k the trap-fix runs found a treasure-room loop (the same +1,000 jewel over and over until the score wraps at 1,000,000), so I cut the curves there. Flip the chart to "No restores only" for the rest of this report, where the scale is very different.
+
+## 2. LR-GoWU: Walking Back Instead of Restoring
+
+LR-GoWU keeps GoWU's idea of picking the most promising place (highest score, then most novel) but every training episode starts from the real start of the game. Each episode:
+
+1. Pick a target **landmark** (a place worth exploring from).
+2. A goal-conditioned return policy π_R walks there from reset. It's trained with PPO plus behaviour cloning on earlier episodes that passed through the landmark.
+3. On arrival, explore with GoWU's held random action until the first death.
+4. Every new place reached becomes a landmark, with this episode as its demo.
+
+The design question is what a "place" is. v1 used one landmark per room, which was too coarse to get past the key (stuck at 100). Finer 16-pixel cells hit a bug where the reachability check threw out every key landmark after a few early failures. v2 fixed that, and it worked: **2,500 points and 6 rooms by ~35M frames**, then flat to 250M.
+
+The return policy itself got good. By the end, 80–95% of returns arrive, and the frozen test (no learning, every game from reset) scored 2,425 and 2,500. The problem is everything else:
+
+<MzReturns />
+
+About **89% of all frames are spent walking back**, and the 11% left for exploring is random bursts that end at the first death. That's not enough to get through the next room. I also tried infinite lives (a death no longer ends the episode). It explored a bit more per return but nothing new turned up, and the returns got sloppy: return success fell to 4–19% and the test dropped to 775 / 1,178.
+
+## 3. A Different Design Hits the Same Wall
+
+To check whether the plateau was something about my design, I ran a completely different no-restore system: GWRW (go-with-the-winner route walker), an existing codebase from a professor's research run. It only sees pixels and reward. Landmarks are rewards and screen changes, a route walker μ follows lists of landmarks, and three learned explorers take over when μ arrives. I ran it from a fresh start with its shipped settings, two replicates to 400M frames.
+
+It landed in exactly the same place: 2,500 and the same 6 rooms by ~25M frames, then flat to 400M.
+
+<MzTests />
+
+The 2,500 route is the same in every run (rooms 1, 2, 5, 6, then 7), and so is where it ends. Room 7 has two laser barriers, and in GWRW about **33,000 lives per run were lost right at its entrance**. In LR-GoWU, the explorer actually found ways past the lasers several times and stored them as landmarks, but π_R could never walk back to them.
+
+## What Didn't Work
+
+- **Matching the paper's number.** My GoWU reaches ~34–39k at 400M (paper: 98.7k), and only gets further with a trap fix the paper doesn't describe.
+- **Spending frames.** LR-GoWU spends almost 9 of every 10 frames walking back, which leaves very little exploring per frame of compute.
+- **Infinite lives.** More exploring per return, but worse returns and nothing new.
+
+## Conclusions and Future Improvement
+
+Restores are doing much more of the work in GoWU than I expected. Two very different no-restore systems learn the first 2,500 points quickly and robustly, and then both stop at the same place. So the next step is to stop looking at curves and study **room 7** directly:
+
+- Measure the laser gate: how long it's on and off, and what a successful crossing actually looks like
+- Figure out why crossings that the explorers *do* find never turn into something the return policy can repeat
+- Try the cheapest swaps between the two systems first, like giving GWRW GoWU's simpler explorer
+
+That's [Part 2](/writing/montezuma-room-7).
+
+Code, the fidelity audit and every run's config: [github.com/michael951021/gowu-montezuma](https://github.com/michael951021/gowu-montezuma).
